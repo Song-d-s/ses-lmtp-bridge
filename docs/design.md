@@ -472,8 +472,10 @@ the verdict's, and under `drop` they're dropped too. The virus verdict is applie
   own redrive moves it after `maxReceiveCount`.
 - A redriven message carrying `bridge_*` attributes is processed normally. Only `bridge_redrive_by` is read, for a
   warning metric once it has passed.
-- **Recovery:** fix the cause, then redrive with `StartMessageMoveTask` before `bridge_redrive_by`. The tags make
-  this safe: nobody is delivered twice.
+- **Recovery:** fix the cause, then redrive with `StartMessageMoveTask` before `bridge_redrive_by`, always with
+  `DestinationArn` set to the source queue's ARN. A redrive to the original source fails with
+  `CouldNotDetermineMessageSource` for messages sent to the DLQ with `SendMessage`, which is how the bridge sends
+  them. The tags make a redrive safe: nobody is delivered twice.
 
 **Reason codes:** `bad_notification`, `unsupported_notification`, `bad_object`, `object_missing`,
 `encrypted_object_unsupported`, `too_large`, `too_many_recipients`, `tag_capacity`, `config_conflict`,
@@ -732,7 +734,9 @@ internal/pqtls/        the PQ TLS policy: groups, client TLS config, handshake c
 internal/bridge/       the per-message state machine; the only place ack ordering lives
 internal/obs/          JSON slog handler, metrics registry, HTTP endpoints
 internal/testutil/lmtpfake/   scripted in-process LMTP server (tests only)
-test/integration/      separate Go module: testcontainers, AWS emulator, Dovecot, the built image
+internal/testutil/container/  runs test containers through the podman or docker CLI (no dependencies)
+internal/testutil/emulator/   the AWS emulator behind a PQ-only TLS proxy
+test/images/           test-only container images (the AWS emulator)
 ```
 
 - `internal/bridge`, `internal/progress` and `internal/mailbox` are owner-reviewed (CODEOWNERS).
@@ -881,7 +885,19 @@ message of only such recipients completes.
 - **No skipping:** `t.Skip` and `testing.Short` are banned by lint, and CI fails on any skipped test in
   `go test -json` output.
 - Test images are pinned by digest. The emulator image is built from AWS's GPG-signed package with the fingerprint
-  checked, and runs with telemetry off. Test configuration is copied into containers, never bind-mounted.
+  checked, published to GHCR and signed with cosign by the `testenv-images` workflow on `main`, and runs with
+  telemetry off. CI fails if the digest pinned in `internal/testutil/emulator` lacks that signature (a check on where
+  the pin came from, not a sandbox for PR code). Test configuration is copied into containers, never bind-mounted.
+- **Running integration tests:** they carry the `integration` build tag and need podman or docker, which
+  `internal/testutil/container` drives through the CLI (`SESLMTP_CONTAINER_ENGINE` picks one). Containers publish
+  on 127.0.0.1 only and are removed when the test ends. `internal/testutil/emulator` starts the emulator and its
+  PQ-only proxy, and reads that run's CA and generated keys from the container; `SESLMTP_EMULATOR_IMAGE` replaces
+  the pinned image, for example with a local build of `test/images/aws-emulator`. Run
+  `go test -tags integration ./...`. Every container carries the label `io.github.bshaw.ses-lmtp-bridge.test=1`;
+  if a test binary is killed before its cleanups run, remove leftovers with
+  `podman rm -f --filter label=io.github.bshaw.ses-lmtp-bridge.test=1`, or with docker
+  `docker rm -f $(docker ps -aq --filter label=io.github.bshaw.ses-lmtp-bridge.test=1)`. Logs dumped on
+  failure have the emulator's per-run secret key redacted.
 - **Named tests and mutants:** an invariant-2 ordering test against a recording fake AWS layer; planted-defect
   mutants for `NoSuchKey` treated as done without `completed`, an ignored h8 mismatch, an ignored hold tag, sending
   past the declared SIZE, and a same-process redrive that must reach the DLQ again; `gremlins` efficacy ≥ 90%; a
@@ -942,8 +958,13 @@ typos, editorconfig-checker and SPDX headers. `make lint test integration e2e` w
   sender, so the message would be delivered with the wrong sender.
 - Whether to refuse `http://` proxies (§5.1). The CONNECT line and proxy credentials cross the network in clear,
   though AWS traffic stays inside TLS. Refusing them is stricter but breaks the common egress-proxy setup.
-- Whether a `StartMessageMoveTask` redrive resets `ApproximateReceiveCount`. If not, backoff after a redrive must
-  be computed differently.
+- Whether a `StartMessageMoveTask` redrive resets `ApproximateReceiveCount`. AWS says redriven messages "are
+  considered new messages", with a new message ID and enqueue time and a reset retention period, so a reset is
+  likely, but no AWS page says so for the count. The AWS Emulator **carries it over**: a message received twice in
+  the DLQ comes back with a count of 3 (`TestIntegrationRedrive` pins this), so the emulator probably differs from
+  AWS here. If real AWS carried it over too, a redriven message would start at a high count, so its backoff would
+  start near `BACKOFF_CAP` and it would reach `maxReceiveCount` sooner, possibly going straight back to the DLQ.
+  A check on real AWS settles it.
 - Who creates release tags: GitHub doesn't accept the GitHub Actions integration as a tag-ruleset bypass actor on
   a personal-account repository, so the release flow needs another tag identity.
 - Whether release-please's commits are verified as the agent App.
