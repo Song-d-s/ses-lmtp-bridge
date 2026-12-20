@@ -154,6 +154,20 @@ auth_username_chars =
 
 `/etc/dovecot/users` holds one line per mailbox, in passwd-file format: `alice@example.com:::::::`.
 
+At the top level of `zz-seslmtp.conf`, `ssl_min_protocol` and `ssl_curve_list` apply to every TLS listener on
+that Dovecot server, including IMAPS and ManageSieve. If your mail apps or webmail clients cannot negotiate
+`X25519MLKEM768` yet, scope those two settings to LMTP instead:
+
+```text
+protocol lmtp {
+  ssl_min_protocol = TLSv1.3
+  ssl_curve_list = X25519MLKEM768
+}
+```
+
+Whichever form you pick, the bridge's own connection stays post-quantum only: it refuses anything else from the
+LMTP server.
+
 The image's service binaries need the `SYS_CHROOT` capability (`--cap-add SYS_CHROOT`). On a distribution
 package, check `openssl version` and `doveconf ssl_min_protocol ssl_curve_list`, and add an LMTPS listener:
 
